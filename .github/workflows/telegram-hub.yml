@@ -1,4 +1,4 @@
-name: Telegram Media Hub
+name: Telegram Media Hub (Encrypted)
 
 on:
   workflow_dispatch:
@@ -27,24 +27,58 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -q pyrogram tgcrypto aiohttp nest-asyncio cachetools
+          pip install -q pyrogram tgcrypto aiohttp nest-asyncio cachetools cryptography
 
       - name: Install cloudflared
         run: |
           sudo wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared
           sudo chmod +x /usr/local/bin/cloudflared
 
-      - name: Verify saved Telegram session exists
+      - name: Decrypt Telegram session & DC keys
+        env:
+          SESSION_KEY: ${{ secrets.SESSION_KEY }}
         run: |
-          if [ ! -f "my_telegram_userbot.session" ]; then
-            echo "❌ ERROR: my_telegram_userbot.session not found in repository root."
-            echo "GitHub Actions cannot read interactive OTP input."
-            echo "Generate my_telegram_userbot.session once and upload it to your PRIVATE repo."
-            exit 1
-          fi
-          echo "✅ Found my_telegram_userbot.session ($(wc -c < my_telegram_userbot.session) bytes)"
+          python3 - << 'PY'
+          import os, sys, json, base64, hashlib
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.fernet import Fernet
 
-      - name: Write exact Python script
+          pw = os.environ.get("SESSION_KEY", "")
+          if not pw:
+              print("❌ ERROR: SESSION_KEY GitHub Secret is not set!")
+              sys.exit(1)
+
+          if not os.path.exists("my_telegram_userbot.session.enc"):
+              print("❌ ERROR: my_telegram_userbot.session.enc not found in repo root!")
+              sys.exit(1)
+
+          def decrypt_file(src, dst):
+              with open(src, "rb") as f:
+                  raw = f.read()
+              salt, token = raw[:16], raw[16:]
+              kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=200_000)
+              key = base64.urlsafe_b64encode(kdf.derive(pw.encode("utf-8")))
+              data = Fernet(key).decrypt(token)
+              with open(dst, "wb") as f:
+                  f.write(data)
+              return hashlib.sha256(data).hexdigest()
+
+          hashes_before = {}
+          hashes_before["my_telegram_userbot.session"] = decrypt_file(
+              "my_telegram_userbot.session.enc", "my_telegram_userbot.session"
+          )
+          if os.path.exists("dc_media_keys.json.enc"):
+              hashes_before["dc_media_keys.json"] = decrypt_file(
+                  "dc_media_keys.json.enc", "dc_media_keys.json"
+              )
+
+          with open("/tmp/enc_hashes.json", "w") as f:
+              json.dump(hashes_before, f)
+          print("✅ Encrypted session decrypted successfully in runner memory/temp.")
+          PY
+
+      - name: Write exact Python script (with private Saved Messages URL delivery)
         run: |
           cat << 'EOF' > stream_hub.py
           import os
@@ -1450,8 +1484,9 @@ jobs:
               await cleanup_old_instances()
               port = get_free_port(8085)
               tunnel_url = start_tunnel(port)
+              print(f"::add-mask::{tunnel_url}", flush=True)
               session_name, workdir = prepare_clean_session()
-              print(f"\n🚀 Tunnel active: {tunnel_url}", flush=True)
+              print("\n🚀 Tunnel active (URL masked from public logs).", flush=True)
 
               app = Client(session_name, api_id=API_ID, api_hash=API_HASH, workdir=workdir,
                            workers=32, max_concurrent_transmissions=16, sleep_threshold=300)
@@ -1517,9 +1552,18 @@ jobs:
               if is_valid_logged_in_session(active):
                   shutil.copyfile(active, f"{SESSION_BASE}.session")
 
+              try:
+                  await app.send_message(
+                      "me",
+                      f"🚀 **Media Hub Online!**\n\n"
+                      f"🏠 **Home Page:**\n`{tunnel_url}`\n\n"
+                      f"📂 **Saved Messages Index:**\n`{tunnel_url}/dl/{me.id}`"
+                  )
+              except Exception as e:
+                  print(f"⚠️ Could not message Saved Messages: {e}", flush=True)
+
               print(f"🤖 Ready! Logged in as {me.first_name} (@{me.username})", flush=True)
-              print(f"🏠 Home Page: {tunnel_url}", flush=True)
-              print(f"📂 Saved Messages Index: {tunnel_url}/dl/{me.id}", flush=True)
+              print("🔒 Links sent privately to your Telegram Saved Messages (not shown in public logs).", flush=True)
               print("👉 Send any file or forward media in Saved Messages to generate links!\n" + "=" * 60, flush=True)
               await asyncio.Event().wait()
 
@@ -1533,15 +1577,55 @@ jobs:
           timeout -s INT 335m python3 -u stream_hub.py || true
           pkill -f cloudflared || true
 
-      - name: Save updated session & DC keys back to repo
+      - name: Re-encrypt changed files, wipe plaintext & save .enc to repo
         if: always()
+        env:
+          SESSION_KEY: ${{ secrets.SESSION_KEY }}
         run: |
+          python3 - << 'PY'
+          import os, json, base64, hashlib
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.fernet import Fernet
+
+          pw = os.environ.get("SESSION_KEY", "")
+          before = {}
+          if os.path.exists("/tmp/enc_hashes.json"):
+              with open("/tmp/enc_hashes.json") as f:
+                  before = json.load(f)
+
+          def encrypt_if_changed(src, dst):
+              if not pw or not os.path.exists(src) or os.path.getsize(src) == 0:
+                  return
+              with open(src, "rb") as f:
+                  data = f.read()
+              cur_hash = hashlib.sha256(data).hexdigest()
+              if before.get(src) == cur_hash and os.path.exists(dst):
+                  return
+              salt = os.urandom(16)
+              kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=200_000)
+              key = base64.urlsafe_b64encode(kdf.derive(pw.encode("utf-8")))
+              token = Fernet(key).encrypt(data)
+              with open(dst, "wb") as f:
+                  f.write(salt + token)
+              print(f"🔐 Updated encrypted file: {dst}")
+
+          encrypt_if_changed("my_telegram_userbot.session", "my_telegram_userbot.session.enc")
+          encrypt_if_changed("dc_media_keys.json", "dc_media_keys.json.enc")
+          PY
+
+          # Wipe plaintext sensitive files before git operations
+          rm -f my_telegram_userbot.session dc_media_keys.json stream_hub.py /tmp/enc_hashes.json
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f my_telegram_userbot.session dc_media_keys.json 2>/dev/null || true
+          git add -f my_telegram_userbot.session.enc 2>/dev/null || true
+          if [ -f "dc_media_keys.json.enc" ]; then
+            git add -f dc_media_keys.json.enc
+          fi
           if ! git diff --cached --quiet; then
-            git commit -m "chore: persist telegram session and dc keys [skip ci]"
+            git commit -m "chore: update encrypted telegram session [skip ci]"
             git push
           else
-            echo "Session and DC keys unchanged."
+            echo "No encrypted session changes to commit."
           fi
