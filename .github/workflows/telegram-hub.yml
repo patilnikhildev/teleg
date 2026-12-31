@@ -1,0 +1,1547 @@
+name: Telegram Media Hub
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: telegram-media-hub
+  cancel-in-progress: true
+
+jobs:
+  run-media-hub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -q pyrogram tgcrypto aiohttp nest-asyncio cachetools
+
+      - name: Install cloudflared
+        run: |
+          sudo wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared
+          sudo chmod +x /usr/local/bin/cloudflared
+
+      - name: Verify saved Telegram session exists
+        run: |
+          if [ ! -f "my_telegram_userbot.session" ]; then
+            echo "❌ ERROR: my_telegram_userbot.session not found in repository root."
+            echo "GitHub Actions cannot read interactive OTP input."
+            echo "Generate my_telegram_userbot.session once and upload it to your PRIVATE repo."
+            exit 1
+          fi
+          echo "✅ Found my_telegram_userbot.session ($(wc -c < my_telegram_userbot.session) bytes)"
+
+      - name: Write exact Python script
+        run: |
+          cat << 'EOF' > stream_hub.py
+          import os
+          import re
+          import gc
+          import sys
+          import uuid
+          import json
+          import math
+          import time
+          import html
+          import signal
+          import socket
+          import shutil
+          import sqlite3
+          import asyncio
+          import logging
+          import threading
+          import subprocess
+          import mimetypes
+          import importlib.util
+          from urllib.parse import quote
+
+          # ----------------------------------------------------------------------------
+          # Dependencies (installed only when missing, so restarts are fast)
+          # ----------------------------------------------------------------------------
+          _MODULES = {"pyrogram": "pyrogram", "tgcrypto": "tgcrypto", "aiohttp": "aiohttp",
+                      "nest_asyncio": "nest-asyncio", "cachetools": "cachetools"}
+          _missing = [pkg for mod, pkg in _MODULES.items() if importlib.util.find_spec(mod) is None]
+          if _missing:
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", *_missing], check=True)
+
+          import nest_asyncio
+          nest_asyncio.apply()
+
+          from aiohttp import web
+          from aiohttp.client_exceptions import ClientError
+          from pyrogram import Client, filters, utils
+          from pyrogram.types import Message
+          try:
+              from pyrogram import raw
+              from pyrogram.file_id import FileId, FileType
+              from pyrogram.session import Session
+              from pyrogram.session.auth import Auth
+              FAST_OK = True
+          except Exception:                                   # unusual Pyrogram fork: use the stock downloader
+              FAST_OK = False
+          from cachetools import TTLCache, LRUCache
+
+          logging.getLogger("aiohttp.server").setLevel(logging.CRITICAL)
+          logging.getLogger("aiohttp.web").setLevel(logging.CRITICAL)
+          logging.getLogger("pyrogram").setLevel(logging.ERROR)      # keep real download errors visible
+          _flood_log_t = [0.0]
+
+
+          class _PyroFilter(logging.Filter):
+              """Turn Pyrogram's FloodWait tracebacks into one readable line."""
+              def filter(self, record):
+                  msg = record.getMessage()
+                  m = re.search(r"wait of (\d+) seconds", msg)
+                  if m:
+                      if time.time() - _flood_log_t[0] > 20:
+                          _flood_log_t[0] = time.time()
+                          print(f"⏳ Telegram rate limit: waiting {m.group(1)}s before it allows the file download "
+                                f"connection. Playback starts automatically. Do not restart the script.", flush=True)
+                      return False
+                  return True
+
+
+          logging.getLogger("pyrogram.client").addFilter(_PyroFilter())
+
+
+          def get_peer_type_fixed(peer_id: int) -> str:
+              s = str(peer_id)
+              return "user" if not s.startswith("-") else ("channel" if s.startswith("-100") else "chat")
+
+
+          utils.get_peer_type = get_peer_type_fixed
+
+          # ----------------------------------------------------------------------------
+          # Configuration
+          # ----------------------------------------------------------------------------
+          API_ID = 1605381
+          API_HASH = "29b3d590ed061ed091f3b4bf554b4727"
+
+          CHUNK_SIZE = 1024 * 1024        # Telegram's maximum download block (1 MiB)
+          SEG_CHUNKS = 4                  # chunks fetched per Telegram request stream (4 MiB)
+          AHEAD_SEGS = 12                 # read-ahead window per viewer (12 x 4 MiB = 48 MiB)
+          FETCH_CONCURRENCY = 16          # parallel Telegram fetches across all viewers
+          CACHE_CHUNKS = 640              # RAM chunk cache (~640 MiB)
+          MAX_RETRIES = 12                # per-segment retries (auth errors, flood waits, network)
+          FAST_CONNECTIONS = 6           # persistent parallel connections per data centre
+          DC_KEYS_FILE = "dc_media_keys.json"  # saved per-DC keys: the login transfer happens once, ever
+          FORCE_RELOGIN = False           # set True once to wipe broken sessions and log in again
+
+          SESSION_BASE = "my_telegram_userbot"
+          PID_FILE = "/tmp/tg_media_hub.pid"
+
+          MIME_FIX = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".m4v": "video/mp4",
+                      ".webm": "video/webm", ".mov": "video/quicktime", ".ts": "video/mp2t",
+                      ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".flac": "audio/flac",
+                      ".ogg": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav"}
+
+          media_cache = TTLCache(maxsize=5000, ttl=7200)      # (chat_key, msg_id) -> record
+          chat_target_cache = TTLCache(maxsize=500, ttl=7200)
+          known_chats = {}                                    # chat_key -> (real_chat_id, title)
+          channel_index_ram = {}                              # chat_key -> {msg_id: item}
+          dialogs_cache = {"t": 0, "data": []}
+
+          tunnel_url = None
+          app = None
+          ME_ID = None
+
+
+          # ============================================================================
+          # 1. SESSION, PROCESS & TUNNEL MANAGEMENT
+          # ============================================================================
+          def kill_previous_instance():
+              """Two live clients sharing one auth key make Telegram answer AUTH_BYTES_INVALID.
+              Make sure an older copy of this script is not still running."""
+              me = os.getpid()
+              script = os.path.basename(sys.argv[0] or "")
+              try:
+                  old = int(open(PID_FILE).read().strip())
+                  if old != me and script and not script.startswith("ipykernel"):
+                      cmd = open(f"/proc/{old}/cmdline", "rb").read().decode(errors="ignore")
+                      if script in cmd and "ipykernel" not in cmd:
+                          os.kill(old, signal.SIGTERM)
+                          time.sleep(1.5)
+              except Exception:
+                  pass
+              try:
+                  open(PID_FILE, "w").write(str(me))
+              except Exception:
+                  pass
+
+
+          async def cleanup_old_instances():
+              loop = asyncio.get_running_loop()
+              loop.set_exception_handler(lambda l, c: None)
+              for obj in list(gc.get_objects()):
+                  try:
+                      cls_name = obj.__class__.__name__
+                      if cls_name == "SQLiteStorage" and getattr(obj, "conn", None):
+                          obj.conn.commit()
+                      elif cls_name == "Dispatcher":
+                          obj.groups.clear()
+                  except Exception:
+                      pass
+              if globals().get("_stats_task"):
+                  globals()["_stats_task"].cancel()
+              if globals().get("_runner"):
+                  try: await globals()["_runner"].cleanup()
+                  except Exception: pass
+              if globals().get("_tg_app"):
+                  try: await globals()["_tg_app"].stop()
+                  except Exception: pass
+              curr = asyncio.current_task()
+              for task in list(asyncio.all_tasks(loop)):
+                  if task is not curr and not task.done():
+                      name = getattr(task.get_coro(), "__qualname__", "")
+                      if any(k in name for k in ("Dispatcher.", "Session.", "Client.", "StreamEngine.")):
+                          task.cancel()
+              await asyncio.sleep(0.2)
+              gc.collect()
+
+
+          def is_valid_logged_in_session(path: str) -> bool:
+              if not os.path.exists(path) or os.path.getsize(path) == 0:
+                  return False
+              try:
+                  conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+                  row = conn.execute("SELECT user_id FROM sessions WHERE user_id IS NOT NULL AND user_id != 0").fetchone()
+                  conn.close()
+                  return bool(row)
+              except Exception:
+                  return False
+
+
+          def prepare_clean_session(base=SESSION_BASE):
+              main_file = f"{base}.session"
+              if FORCE_RELOGIN:
+                  for p in [main_file] + [os.path.join("/tmp", f) for f in os.listdir("/tmp") if f.endswith(".session")]:
+                      try: os.remove(p)
+                      except Exception: pass
+              valid_source = None
+              if is_valid_logged_in_session(main_file):
+                  valid_source = main_file
+              else:
+                  tmp_files = [os.path.join("/tmp", f) for f in os.listdir("/tmp") if f.endswith(".session")]
+                  tmp_files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+                  for tf in tmp_files:
+                      if is_valid_logged_in_session(tf):
+                          valid_source = tf
+                          shutil.copyfile(tf, main_file)
+                          break
+              run_name = f"tg_bot_{uuid.uuid4().hex[:8]}"
+              if valid_source:
+                  shutil.copyfile(valid_source, f"/tmp/{run_name}.session")
+              return run_name, "/tmp"
+
+
+          def get_free_port(start=8085) -> int:
+              for port in range(start, 65535):
+                  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                      try:
+                          s.bind(("0.0.0.0", port))
+                          return port
+                      except OSError:
+                          continue
+              raise RuntimeError("No free port.")
+
+
+          def start_tunnel(port: int) -> str:
+              subprocess.run(["pkill", "-f", "cloudflared"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+              cf = "/usr/local/bin/cloudflared"
+              if not os.path.exists(cf):
+                  subprocess.run(["wget", "-q", "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", "-O", cf], check=True)
+                  subprocess.run(["chmod", "+x", cf], check=True)
+              proc = subprocess.Popen(
+                  [cf, "tunnel", "--url", f"http://127.0.0.1:{port}", "--protocol", "http2", "--no-autoupdate"],
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+              )
+              found, ready = {}, threading.Event()
+
+              def _reader():
+                  # IMPORTANT: keep draining the pipe for the whole lifetime of the tunnel.
+                  # If nobody reads it, cloudflared blocks on a full pipe and every stream freezes.
+                  for line in proc.stdout:
+                      if "url" not in found:
+                          m = re.search(r"https://[-a-zA-Z0-9.]+\.trycloudflare\.com", line)
+                          if m and not m.group(0).startswith("https://api."):
+                              found["url"] = m.group(0)
+                              ready.set()
+
+              threading.Thread(target=_reader, daemon=True).start()
+              if not ready.wait(40):
+                  raise RuntimeError("Tunnel timeout.")
+              globals()["_tunnel_proc"] = proc
+              return found["url"]
+
+
+          # ============================================================================
+          # 2. DATA PROCESSING & INDEXING
+          # ============================================================================
+          def normalize_chat_key(raw: str) -> str:
+              s = str(raw).strip()
+              if s.startswith("-100") and s[4:].isdigit():
+                  return s[4:]
+              return s
+
+
+          def extract_media_object(m: Message):
+              if not m or m.empty:
+                  return None
+              med = m.video or m.document or m.audio or m.animation or m.voice or m.video_note
+              if isinstance(med, list):
+                  med = med[-1]
+              return med
+
+
+          def sanitize_filename_part(s: str) -> str:
+              s = re.sub(r'[\\/*?:"<>|\r\n\t]+', " ", str(s))
+              return re.sub(r"\s+", " ", s).strip(" .-_")
+
+
+          def extract_caption_title(caption: str) -> str:
+              if not caption:
+                  return ""
+              for line in caption.splitlines():
+                  clean = line.strip()
+                  if not clean:
+                      continue
+                  if re.match(r"^(https?://|t\.me/|telegram\.me/|@[a-zA-Z0-9_]+$)", clean, re.I):
+                      continue
+                  clean = re.sub(r"^[\W_]+", "", clean).strip()
+                  clean = re.sub(r"^(?:file\s*name|name|title|topic|lecture|video|class)\s*[:\-–|]\s*", "", clean, flags=re.I)
+                  clean = sanitize_filename_part(clean)
+                  if len(clean) >= 2:
+                      return clean[:90].strip()
+              return ""
+
+
+          def make_item(rec: dict, chat_key: str) -> dict:
+              return {
+                  "msg_id": rec["msg_id"],
+                  "actual_name": rec["actual_name"],
+                  "internal_name": rec["internal_name"],
+                  "display_name": rec["display_name"],
+                  "caption": rec["caption"],
+                  "size": rec["file_size"],
+                  "duration": rec["duration"],
+                  "kind": rec["kind"],
+                  "ext": rec["ext"],
+                  "date": rec["date"],
+                  "path": f"/dl/{chat_key}/{rec['msg_id']}/{quote(rec['stream_filename'])}",
+              }
+
+
+          def build_media_record(m: Message, med, msg_id: int, raw_chat_str: str = "") -> dict:
+              chat_key = normalize_chat_key(raw_chat_str) if raw_chat_str else ""
+              mime_type = getattr(med, "mime_type", None) or ""
+              raw_internal = getattr(med, "file_name", None)
+              ext = ""
+              if raw_internal:
+                  _, ext = os.path.splitext(raw_internal)
+              if not ext and mime_type:
+                  ext = mimetypes.guess_extension(mime_type) or ""
+              if not ext:
+                  ext = ".mp4" if (getattr(m, "video", None) or "video" in mime_type) else ".bin"
+              if not mime_type or mime_type == "application/octet-stream":
+                  mime_type = MIME_FIX.get(ext.lower()) or mimetypes.guess_type(f"file{ext}")[0] or mime_type or "application/octet-stream"
+
+              if raw_internal:
+                  internal_name = sanitize_filename_part(raw_internal)
+                  if not internal_name.lower().endswith(ext.lower()):
+                      internal_name = f"{internal_name}{ext}"
+              else:
+                  internal_name = f"telegram_media_{msg_id}{ext}"
+              internal_stem = os.path.splitext(internal_name)[0]
+
+              caption_raw = (getattr(m, "caption", None) or getattr(m, "text", None) or "").strip()
+              actual_name = extract_caption_title(caption_raw)
+              if not actual_name:
+                  embedded_title = getattr(med, "title", None)
+                  if embedded_title:
+                      actual_name = sanitize_filename_part(embedded_title)
+              if not actual_name:
+                  actual_name = internal_stem
+              if actual_name.lower().endswith(ext.lower()):
+                  actual_name = actual_name[:-len(ext)].strip()
+
+              ext_lower = ext.lower()
+              if mime_type.startswith("video/") or ext_lower in (".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".ts"):
+                  kind = "video"
+              elif mime_type.startswith("audio/") or ext_lower in (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus"):
+                  kind = "audio"
+              else:
+                  kind = "document"
+
+              file_size = getattr(med, "file_size", 0) or 0
+              rec = {
+                  "media": med,
+                  "file_id": getattr(med, "file_id", None),
+                  "msg_id": msg_id,
+                  "actual_name": actual_name,
+                  "internal_name": internal_name,
+                  "display_name": f"{actual_name} ({internal_name})",
+                  "stream_filename": f"{actual_name} ({internal_name}){ext}",
+                  "caption": caption_raw.replace("\n", " ")[:180],
+                  "mime_type": mime_type,
+                  "ext": ext.lstrip(".").upper()[:6] or kind.upper(),
+                  "kind": kind,
+                  "file_size": file_size,
+                  "total_chunks": math.ceil(file_size / CHUNK_SIZE) if file_size else 0,
+                  "duration": getattr(med, "duration", 0) or 0,
+                  "date": m.date.strftime("%d %b %Y") if getattr(m, "date", None) else "",
+              }
+              if chat_key:
+                  media_cache[(chat_key, msg_id)] = rec
+                  channel_index_ram.setdefault(chat_key, {})[msg_id] = make_item(rec, chat_key)
+              return rec
+
+
+          async def resolve_valid_chat(raw_chat_str: str):
+              chat_key = normalize_chat_key(raw_chat_str)
+              if chat_key in known_chats:
+                  return known_chats[chat_key]
+              if chat_key in chat_target_cache:
+                  return chat_target_cache[chat_key]
+              candidates = []
+              if chat_key.startswith("-") and chat_key[1:].isdigit():
+                  candidates.append(int(chat_key))
+              elif chat_key.isdigit():
+                  candidates.append(int(f"-100{chat_key}"))
+                  candidates.append(int(chat_key))
+              else:
+                  candidates.append(chat_key)
+              for target in candidates:
+                  try:
+                      chat = await asyncio.wait_for(app.get_chat(target), timeout=5)
+                      title = chat.title or f"{chat.first_name or ''} {chat.last_name or ''}".strip() or f"Channel {chat_key}"
+                      info = (chat.id, title)
+                      chat_target_cache[chat_key] = info
+                      return info
+                  except Exception:
+                      pass
+              return (candidates[0], f"Channel {chat_key}")
+
+
+          async def fast_index_batch(raw_chat_str: str, offset_id: int = 0, around_id: int = 0, search_q: str = ""):
+              chat_key = normalize_chat_key(raw_chat_str)
+              chat_id, chat_title = await resolve_valid_chat(chat_key)
+              if around_id > 0:
+                  offset_id = around_id + 25
+              items, state = [], {"last": 0, "done": False}
+
+              async def _scan():
+                  if search_q:
+                      gen = app.search_messages(chat_id, query=search_q, limit=80)
+                  else:
+                      gen = app.get_chat_history(chat_id, limit=800, offset_id=offset_id)
+                  async for m in gen:
+                      state["last"] = m.id
+                      med = extract_media_object(m)
+                      if med and (getattr(med, "file_size", 0) or 0) > 0:
+                          build_media_record(m, med, m.id, chat_key)
+                          items.append(channel_index_ram[chat_key][m.id])
+                          if not search_q and len(items) >= 40:
+                              return
+                  state["done"] = True
+
+              try:
+                  await asyncio.wait_for(_scan(), timeout=15)
+              except asyncio.TimeoutError:
+                  pass
+              except Exception as e:
+                  print(f"⚠️ Index scan notice: {type(e).__name__}: {e}", flush=True)
+
+              if not items and offset_id == 0 and not search_q and chat_key in channel_index_ram:
+                  items = sorted(channel_index_ram[chat_key].values(), key=lambda x: x["msg_id"], reverse=True)[:60]
+                  if items:
+                      state["last"] = items[-1]["msg_id"]
+              has_more = (not search_q) and (not state["done"]) and state["last"] > 1
+              return chat_title, items, state["last"], has_more
+
+
+          async def get_media_record(raw_chat_str: str, msg_id: int):
+              chat_key = normalize_chat_key(raw_chat_str)
+              if (chat_key, msg_id) in media_cache:
+                  return media_cache[(chat_key, msg_id)]
+              chat_id, _ = await resolve_valid_chat(chat_key)
+              try:
+                  m = await asyncio.wait_for(app.get_messages(chat_id, msg_id), timeout=8)
+                  med = extract_media_object(m)
+                  if med:
+                      return build_media_record(m, med, msg_id, chat_key)
+              except Exception:
+                  pass
+              return None
+
+
+          async def refresh_record(chat_key: str, rec: dict):
+              """File references expire after a while. Re-read the message to get a fresh one."""
+              chat_id, _ = await resolve_valid_chat(chat_key)
+              m = await app.get_messages(chat_id, rec["msg_id"])
+              med = extract_media_object(m)
+              if med:
+                  rec["media"], rec["file_id"] = med, med.file_id
+
+
+          def _load_keys():
+              try:
+                  return json.load(open(DC_KEYS_FILE))
+              except Exception:
+                  return {}
+
+
+          def load_dc_key(dc: int):
+              h = _load_keys().get(f"{ME_ID}:{dc}")
+              try:
+                  return bytes.fromhex(h) if h else None
+              except ValueError:
+                  return None
+
+
+          def save_dc_key(dc: int, key: bytes):
+              d = _load_keys()
+              d[f"{ME_ID}:{dc}"] = key.hex()
+              try:
+                  with open(DC_KEYS_FILE, "w") as f:
+                      json.dump(d, f)
+                  os.chmod(DC_KEYS_FILE, 0o600)               # these are login keys: keep the file private
+              except Exception:
+                  pass
+
+
+          def forget_dc_key(dc: int):
+              d = _load_keys()
+              if d.pop(f"{ME_ID}:{dc}", None) is not None:
+                  try:
+                      with open(DC_KEYS_FILE, "w") as f:
+                          json.dump(d, f)
+                  except Exception:
+                      pass
+
+
+          def make_location(file_id_str: str):
+              fid = FileId.decode(file_id_str)
+              if fid.file_type in (FileType.PHOTO, FileType.CHAT_PHOTO):
+                  raise ValueError("not a document")
+              return raw.types.InputDocumentFileLocation(
+                  id=fid.media_id, access_hash=fid.access_hash,
+                  file_reference=fid.file_reference, thumb_size=fid.thumbnail_size)
+
+
+          # ============================================================================
+          # 3. STREAM ENGINE  (parallel segment fetching + shared RAM cache)
+          # ============================================================================
+          class StreamEngine:
+              """
+              Telegram serves one 1 MiB block per request, so a single sequential download is
+              limited by round-trip time. This engine splits a file into 4 MiB segments, fetches
+              several segments in parallel ahead of the player, caches every chunk in RAM and
+              shares in-flight work between viewers (seeks, probes and VLC reconnects reuse data).
+              """
+
+              def __init__(self):
+                  self.cache = LRUCache(maxsize=CACHE_CHUNKS)
+                  self.waiters = {}      # (ck, mid, idx) -> [futures]
+                  self.inflight = {}     # (ck, mid, seg) -> Task
+                  self._sem = None
+                  self._log_t = {}
+                  self.dc_locks = {}
+                  self.pools = {}
+                  self.fast_fail = 0
+                  self.fast_off = False
+                  self.in_bytes = 0
+
+              def sem(self):
+                  if self._sem is None:
+                      self._sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+                  return self._sem
+
+              def log(self, key, msg):
+                  now = time.time()
+                  if now - self._log_t.get(key, 0) > 8:
+                      self._log_t[key] = now
+                      print(msg, flush=True)
+
+              # ---- persistent media connections -------------------------------------
+              async def get_pool(self, dc):
+                  pool = self.pools.get(dc)
+                  if pool:
+                      return pool
+                  async with self.dc_locks.setdefault(dc, asyncio.Lock()):
+                      pool = self.pools.get(dc)
+                      if not pool:
+                          pool = self.pools[dc] = await self._build_pool(dc)
+                      return pool
+
+              async def _open_session(self, dc, key, test_mode):
+                  sess = Session(app, dc, key, test_mode, is_media=True)
+                  await sess.start()
+                  return sess
+
+              async def _build_pool(self, dc):
+                  """Pyrogram's get_file opens a fresh connection, runs a new key handshake and re-exports
+                  the login for EVERY download call, which is what triggers FLOOD_WAIT and AUTH_BYTES_INVALID.
+                  Here the handshake and login transfer happen once per data centre (the key is saved to disk),
+                  then several parallel connections share that key for all downloads."""
+                  test_mode = await app.storage.test_mode()
+                  home = await app.storage.dc_id()
+                  first = key = None
+                  if dc == home:
+                      key = await app.storage.auth_key()
+                      first = await self._open_session(dc, key, test_mode)
+                  else:
+                      key = load_dc_key(dc)
+                      if key:
+                          try:
+                              first = await self._open_session(dc, key, test_mode)
+                              await first.invoke(raw.functions.users.GetUsers(id=[raw.types.InputUserSelf()]))
+                              print(f"🔑 DC {dc}: reusing saved login (no transfer needed)", flush=True)
+                          except asyncio.CancelledError:
+                              raise
+                          except Exception as e:
+                              print(f"ℹ️ Saved login for DC {dc} is no longer valid ({type(e).__name__}); creating a new one", flush=True)
+                              forget_dc_key(dc)
+                              try:
+                                  if first: await first.stop()
+                              except Exception:
+                                  pass
+                              first = key = None
+                      if first is None:
+                          print(f"🔐 DC {dc}: one-time login transfer (saved afterwards, never repeated). "
+                                f"If Telegram rate-limits it, this waits automatically.", flush=True)
+                          key = await Auth(app, dc, test_mode).create()
+                          first = await self._open_session(dc, key, test_mode)
+                          for attempt in range(1, 8):
+                              try:
+                                  exported = await app.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc))
+                                  await first.invoke(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
+                                  break
+                              except asyncio.CancelledError:
+                                  raise
+                              except Exception as e:
+                                  if attempt >= 7:
+                                      raise
+                                  if type(e).__name__ == "FloodWait":
+                                      wait = float(getattr(e, "value", 10)) + 1
+                                      print(f"⏳ Telegram asks to wait {wait:.0f}s before the login transfer; waiting…", flush=True)
+                                  else:
+                                      wait = min(2 * attempt, 10)
+                                  await asyncio.sleep(wait)
+                          save_dc_key(dc, key)
+                  pool = [first]
+                  for _ in range(max(0, FAST_CONNECTIONS - 1)):
+                      try:
+                          pool.append(await self._open_session(dc, key, test_mode))
+                      except asyncio.CancelledError:
+                          raise
+                      except Exception as e:
+                          print(f"⚠️ Could not open an extra connection ({type(e).__name__}); continuing with {len(pool)}", flush=True)
+                          break
+                  print(f"✅ DC {dc} ready with {len(pool)} parallel connections", flush=True)
+                  return pool
+
+              async def _fast(self, rec, pool, seg, start, count):
+                  loc = make_location(rec["file_id"])
+                  sess = pool[seg % len(pool)]
+                  for i in range(count):
+                      r = await sess.invoke(
+                          raw.functions.upload.GetFile(location=loc, offset=(start + i) * CHUNK_SIZE, limit=CHUNK_SIZE),
+                          sleep_threshold=30)
+                      data = getattr(r, "bytes", None)
+                      if data is None:
+                          raise RuntimeError("unexpected GetFile result (CDN redirect)")
+                      yield data
+                      if len(data) < CHUNK_SIZE:
+                          return
+
+              def put(self, ck, mid, idx, data):
+                  k = (ck, mid, idx)
+                  self.cache[k] = data
+                  self.in_bytes += len(data)
+                  for f in self.waiters.pop(k, ()):
+                      if not f.done():
+                          f.set_result(data)
+
+              def _fail(self, ck, mid, first, last, exc):
+                  for i in range(first, last + 1):
+                      for f in self.waiters.pop((ck, mid, i), ()):
+                          if not f.done():
+                              f.set_exception(exc)
+
+              def _have(self, ck, mid, first, last):
+                  return all((ck, mid, i) in self.cache for i in range(first, last + 1))
+
+              def schedule(self, ck, rec, seg):
+                  mid, total = rec["msg_id"], rec["total_chunks"]
+                  first = seg * SEG_CHUNKS
+                  if first >= total:
+                      return None
+                  last = min(first + SEG_CHUNKS, total) - 1
+                  if self._have(ck, mid, first, last):
+                      return None
+                  key = (ck, mid, seg)
+                  t = self.inflight.get(key)
+                  if t and not t.done():
+                      return key
+                  self.inflight[key] = asyncio.create_task(self._fetch(ck, rec, seg, first, last))
+                  return key
+
+              async def _fetch(self, ck, rec, seg, first, last):
+                  mid, key = rec["msg_id"], (ck, rec["msg_id"], seg)
+                  attempt = 0
+                  try:
+                      while True:
+                          missing = [i for i in range(first, last + 1) if (ck, mid, i) not in self.cache]
+                          if not missing:
+                              return
+                          start, count = missing[0], missing[-1] - missing[0] + 1
+                          got, pool = 0, None
+                          try:
+                              if FAST_OK and not self.fast_off:
+                                  pool = await self.get_pool(FileId.decode(rec["file_id"]).dc_id)
+                              async with self.sem():
+                                  idx = start
+                                  src = (self._fast(rec, pool, seg, start, count) if pool
+                                         else app.stream_media(rec["file_id"], offset=start, limit=count))
+                                  async for chunk in src:
+                                      self.put(ck, mid, idx, chunk)
+                                      idx += 1
+                                      got += 1
+                              if any((ck, mid, i) not in self.cache for i in range(first, last + 1)):
+                                  raise RuntimeError("short read")
+                              self.fast_fail = 0
+                              return
+                          except asyncio.CancelledError:
+                              raise
+                          except Exception as e:
+                              attempt = 0 if got else attempt + 1
+                              name = type(e).__name__
+                              self.log(name, f"⚠️ Segment #{mid}/{seg} {name}: {str(e)[:90]} (attempt {attempt}/{MAX_RETRIES})")
+                              if FAST_OK and not self.fast_off and name not in ("FloodWait", "FileReferenceExpired", "TimeoutError"):
+                                  self.fast_fail += 1
+                                  if self.fast_fail >= 10:
+                                      self.fast_off = True
+                                      print("⚠️ Multi-connection downloader disabled after repeated errors; using Pyrogram's standard one", flush=True)
+                              if attempt >= MAX_RETRIES:
+                                  raise
+                              if name == "FloodWait":
+                                  await asyncio.sleep(min(float(getattr(e, "value", 2)) + 0.5, 60))
+                              elif name == "FileReferenceExpired":
+                                  try: await refresh_record(ck, rec)
+                                  except Exception: await asyncio.sleep(1)
+                              else:
+                                  await asyncio.sleep(min(0.4 * attempt, 3))
+                  except asyncio.CancelledError:
+                      raise
+                  except Exception as e:
+                      self._fail(ck, mid, first, last, e)
+                  finally:
+                      if self.inflight.get(key) is asyncio.current_task():
+                          self.inflight.pop(key, None)
+
+              async def get(self, ck, rec, idx):
+                  mid = rec["msg_id"]
+                  k = (ck, mid, idx)
+                  data = self.cache.get(k)
+                  if data is not None:
+                      return data
+                  fut = asyncio.get_running_loop().create_future()
+                  self.waiters.setdefault(k, []).append(fut)
+                  self.schedule(ck, rec, idx // SEG_CHUNKS)
+                  try:
+                      return await asyncio.wait_for(fut, 300)
+                  finally:
+                      lst = self.waiters.get(k)
+                      if lst and fut in lst:
+                          lst.remove(fut)
+                          if not lst:
+                              self.waiters.pop(k, None)
+
+              def prefetch(self, ck, rec, idx, last_chunk, keys: set):
+                  s0 = idx // SEG_CHUNKS
+                  s1 = min(idx + AHEAD_SEGS * SEG_CHUNKS, last_chunk) // SEG_CHUNKS
+                  for seg in range(s0, s1 + 1):
+                      k = self.schedule(ck, rec, seg)
+                      if k:
+                          keys.add(k)
+
+              def cancel_idle(self, keys: set):
+                  """Stop read-ahead work nobody is waiting for (viewer seeked away or left)."""
+                  for key in keys:
+                      t = self.inflight.get(key)
+                      if not t or t.done():
+                          continue
+                      ck, mid, seg = key
+                      first = seg * SEG_CHUNKS
+                      if not any(self.waiters.get((ck, mid, i)) for i in range(first, first + SEG_CHUNKS)):
+                          t.cancel()
+
+
+          engine = StreamEngine()
+          STATS = {"out": 0, "wait": 0.0, "write": 0.0, "in_mbps": 0.0, "out_mbps": 0.0}
+
+
+          async def stats_loop():
+              """Measures where time goes: Telegram -> server, or server -> player (tunnel)."""
+              t0, i0, o0 = time.monotonic(), engine.in_bytes, STATS["out"]
+              p = (t0, i0, o0, STATS["wait"], STATS["write"])
+              tick = 0
+              while True:
+                  await asyncio.sleep(2)
+                  now = time.monotonic()
+                  dt = now - t0
+                  STATS["in_mbps"] = (engine.in_bytes - i0) / dt / 1048576
+                  STATS["out_mbps"] = (STATS["out"] - o0) / dt / 1048576
+                  t0, i0, o0 = now, engine.in_bytes, STATS["out"]
+                  tick += 1
+                  if tick % 3 == 0:
+                      pt, pi, po, pw, pk = p
+                      span = now - pt
+                      din, dout = (engine.in_bytes - pi) / span / 1048576, (STATS["out"] - po) / span / 1048576
+                      if din > 0.05 or dout > 0.05:
+                          print(f"📊 Telegram→server {din:5.1f} MB/s | server→player {dout:5.1f} MB/s | "
+                                f"waited on Telegram {STATS['wait'] - pw:4.1f}s | writing to player {STATS['write'] - pk:4.1f}s "
+                                f"(of {span:.0f}s)", flush=True)
+                      p = (now, engine.in_bytes, STATS["out"], STATS["wait"], STATS["write"])
+
+
+          async def background_prewarm(raw_chat_str: str, msg_id: int):
+              ck = normalize_chat_key(raw_chat_str)
+              rec = await get_media_record(ck, msg_id)
+              if not rec or rec["total_chunks"] <= 0:
+                  return
+              engine.schedule(ck, rec, 0)                                    # start of file
+              engine.schedule(ck, rec, (rec["total_chunks"] - 1) // SEG_CHUNKS)  # tail (mp4 index)
+
+
+          # ============================================================================
+          # 4. UI TEMPLATES
+          # ============================================================================
+          BASE_CSS = r"""
+          :root{--bg:#0c0f1a;--surface:#131829;--raised:#1b2138;--line:#272f4b;--text:#e9ecf8;--muted:#8d96b6;
+          --accent:#7c9cff;--accent-ink:#0b1020;--video:#04050a;--ok:#5fd39a;--warn:#f2b45a;--bad:#ff7a8a;
+          --shadow:0 12px 40px rgba(0,0,0,.35);color-scheme:dark}
+          :root[data-theme=light]{--bg:#f3f4fa;--surface:#fff;--raised:#eceef8;--line:#dcdfee;--text:#141a2f;--muted:#5b6485;
+          --accent:#3555d6;--accent-ink:#fff;--video:#0a0c14;--ok:#1f9d63;--warn:#b7791f;--bad:#d1384c;
+          --shadow:0 12px 30px rgba(20,26,47,.12);color-scheme:light}
+          *{box-sizing:border-box}
+          html{-webkit-text-size-adjust:100%}
+          body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Instrument Sans",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh}
+          h1,h2,h3{font-family:"Bricolage Grotesque","Instrument Sans",system-ui,sans-serif;margin:0;letter-spacing:-.01em}
+          button,input,select{font:inherit;color:inherit}
+          a{color:inherit;text-decoration:none}
+          svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none}
+          :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+          ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px}
+          .topbar{position:sticky;top:0;z-index:40;height:60px;display:flex;align-items:center;justify-content:space-between;gap:12px;
+          padding:0 20px;background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+          .brand{display:flex;align-items:center;gap:12px;min-width:0}
+          .brand h1{font-size:18px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .brand small{display:block;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+          .logo{width:34px;height:34px;border-radius:10px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:700;flex:none}
+          .ib{width:36px;height:36px;border-radius:10px;border:1px solid var(--line);background:var(--surface);display:inline-grid;place-items:center;cursor:pointer;transition:background .15s,border-color .15s}
+          .ib:hover{background:var(--raised);border-color:var(--muted)}
+          .btn{display:inline-flex;align-items:center;gap:7px;height:36px;padding:0 13px;border-radius:10px;border:1px solid var(--line);background:var(--surface);cursor:pointer;font-weight:500;font-size:13px;white-space:nowrap;transition:background .15s,border-color .15s}
+          .btn:hover{background:var(--raised);border-color:var(--muted)}
+          .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+          .btn.primary:hover{filter:brightness(1.08)}
+          .btn[disabled]{opacity:.4;cursor:not-allowed}
+          .field{height:40px;width:100%;padding:0 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface)}
+          .field:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
+          .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);opacity:0;pointer-events:none;z-index:99;
+          padding:10px 16px;border-radius:12px;background:var(--text);color:var(--bg);font-weight:500;font-size:13px;transition:.2s}
+          .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+          @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+          """
+
+          THEME_BOOT = r"""<script>try{var t=localStorage.getItem('theme');if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';document.documentElement.dataset.theme=t}catch(e){}</script>"""
+          FONTS = r"""<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+          <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">"""
+          THEME_BTN = r"""<button class="ib" id="themeBtn" title="Switch theme" aria-label="Switch theme"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg></button>"""
+
+          HOME_HTML_TEMPLATE = r"""<!DOCTYPE html>
+          <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Media Hub</title>__THEME_BOOT__ __FONTS__
+          <style>__CSS__
+          .wrap{max-width:1040px;margin:0 auto;padding:28px 20px 60px}
+          .lead{margin:6px 0 22px}.lead h2{font-size:30px;font-weight:700}.lead p{margin:4px 0 0;color:var(--muted)}
+          .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;margin-top:18px}
+          .chat{display:flex;align-items:center;gap:14px;padding:14px;border-radius:14px;border:1px solid var(--line);background:var(--surface);transition:border-color .15s,background .15s}
+          .chat:hover{border-color:var(--accent);background:var(--raised)}
+          .av{width:46px;height:46px;border-radius:50%;flex:none;display:grid;place-items:center;font-weight:700;font-size:18px;color:#fff;background:hsl(var(--h) 52% 42%)}
+          .ct{min-width:0}.ct b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ct small{color:var(--muted);font-size:12.5px}
+          .state{padding:48px 0;text-align:center;color:var(--muted)}
+          </style></head>
+          <body>
+          <header class="topbar"><div class="brand"><div class="logo">TG</div><h1>Media Hub</h1></div>__THEME_BTN__</header>
+          <main class="wrap">
+            <div class="lead"><h2>Your chats</h2><p>Pick a channel or group to browse and stream its videos, audio and files.</p></div>
+            <input id="q" class="field" type="search" placeholder="Search chats (press / to focus)" autocomplete="off">
+            <div id="grid" class="grid"></div>
+            <div id="state" class="state">Loading your chats…</div>
+          </main>
+          <script>
+          const $=id=>document.getElementById(id);let chats=[];
+          const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+          const hue=s=>{let h=0;for(const c of s)h=(h*31+c.charCodeAt(0))%360;return h};
+          $('themeBtn').onclick=()=>{const r=document.documentElement;const n=r.dataset.theme==='light'?'dark':'light';r.dataset.theme=n;try{localStorage.setItem('theme',n)}catch(e){}};
+          function render(){
+            const q=$('q').value.trim().toLowerCase();
+            const list=chats.filter(c=>!q||c.title.toLowerCase().includes(q));
+            $('grid').innerHTML=list.map(c=>`<a class="chat" href="/dl/${encodeURIComponent(c.id)}"><span class="av" style="--h:${hue(c.title)}">${esc([...c.title][0]||'?').toUpperCase()}</span><span class="ct"><b>${esc(c.title)}</b><small>${esc(c.type)}</small></span></a>`).join('');
+            $('state').textContent=list.length?'':(chats.length?'No chat matches that search.':'No chats found. Make sure this account has joined at least one chat.');
+            $('state').style.display=list.length?'none':'block';
+          }
+          $('q').addEventListener('input',render);
+          document.addEventListener('keydown',e=>{if(e.key==='/'&&document.activeElement!==$('q')){e.preventDefault();$('q').focus()}});
+          fetch('/api/chats').then(r=>r.json()).then(d=>{chats=d.chats||[];render()}).catch(()=>{$('state').textContent='Could not load chats. Check that the script is still running.'});
+          </script></body></html>"""
+
+          INDEX_HTML_TEMPLATE = r"""<!DOCTYPE html>
+          <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>__CHAT_TITLE__</title>__THEME_BOOT__ __FONTS__
+          <style>__CSS__
+          .shell{max-width:1360px;margin:0 auto;padding:20px}
+          .layout{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(330px,1fr);gap:20px;align-items:start}
+          .stage{position:sticky;top:80px;background:var(--surface);border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
+          .screen{position:relative;background:var(--video);aspect-ratio:16/9;max-height:68vh;width:100%;display:grid;place-items:center}
+          .screen video{width:100%;height:100%;max-height:68vh;background:#000;outline:none}
+          .empty{text-align:center;color:#8d96b6;padding:24px}.empty svg{width:42px;height:42px;margin-bottom:8px;opacity:.7}.empty p{margin:0;font-size:14px}
+          .panel{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;text-align:center;padding:24px;background:var(--raised)}
+          .panel[hidden],.screen video[hidden],.empty[hidden]{display:none}
+          .panel .big{width:76px;height:76px;border-radius:20px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent)}
+          .panel .big svg{width:36px;height:36px}.panel h3{font-size:16px;max-width:520px;word-break:break-word}.panel p{margin:0;color:var(--muted);font-size:13px}
+          .panel audio{width:min(440px,86vw)}
+          .runway{padding:12px 16px 0}
+          .bar{position:relative;height:6px;border-radius:6px;background:var(--raised);overflow:hidden}
+          .bar i{position:absolute;top:0;bottom:0;background:color-mix(in srgb,var(--ok) 55%,transparent)}
+          .bar b{position:absolute;left:0;top:0;bottom:0;background:var(--accent);width:0}
+          .runway span{display:block;margin-top:6px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+          .runway span.low{color:var(--warn)}
+          .runway em{display:block;font-style:normal;font-size:12px;color:var(--muted);margin-top:2px}
+          .now{padding:8px 16px 4px}.now h2{font-size:18px;font-weight:600;word-break:break-word}.now p{margin:2px 0 0;font-size:13px;color:var(--muted)}
+          .tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 16px 16px}
+          .tools .sp{flex:1}
+          .tools select{height:36px;border-radius:10px;border:1px solid var(--line);background:var(--surface);padding:0 8px;cursor:pointer}
+          .tools label{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted);cursor:pointer;user-select:none}
+          .tools input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px}
+          .jump{display:flex;gap:6px}.jump input{width:104px;height:36px;border-radius:10px;border:1px solid var(--line);background:var(--surface);padding:0 10px;font-variant-numeric:tabular-nums}
+          .library{min-width:0}
+          .filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+          .seg{display:inline-flex;padding:3px;border-radius:12px;background:var(--surface);border:1px solid var(--line)}
+          .seg button{border:0;background:none;padding:6px 12px;border-radius:9px;font-size:13px;font-weight:500;color:var(--muted);cursor:pointer}
+          .seg button[aria-pressed=true]{background:var(--accent);color:var(--accent-ink)}
+          .filters .field{flex:1;min-width:150px;height:38px}
+          .list{display:grid;gap:8px}
+          .row{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface);cursor:pointer;transition:border-color .15s,background .15s}
+          .row:hover{border-color:var(--muted)}
+          .row.cur{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--surface))}
+          .glyph{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;flex:none}
+          .k-video{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent)}
+          .k-audio{background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--ok)}
+          .k-document{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn)}
+          .meta{min-width:0;flex:1}.name{font-size:14.5px;font-weight:600;line-height:1.3;word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-family:"Instrument Sans",system-ui,sans-serif;letter-spacing:0}
+          .sub{margin:2px 0 0;display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+          .cap{margin:2px 0 0;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .acts{display:flex;gap:4px;flex:none}.acts .ib{width:32px;height:32px;border-color:transparent;background:none}.acts .ib:hover{background:var(--raised)}
+          .more{display:grid;place-items:center;gap:10px;padding:22px 0;color:var(--muted);font-size:13px}
+          .spin{width:18px;height:18px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--accent);animation:sp .8s linear infinite}@keyframes sp{to{transform:rotate(1turn)}}
+          .none{padding:36px 16px;text-align:center;border:1px dashed var(--line);border-radius:12px;color:var(--muted);display:grid;gap:10px;justify-items:center}
+          @media(max-width:960px){.layout{grid-template-columns:1fr}.stage{position:static}.shell{padding:12px}.acts .hide-sm{display:none}}
+          </style></head>
+          <body>
+          <header class="topbar">
+            <div class="brand"><a class="ib" href="/" aria-label="All chats" title="All chats"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></a>
+              <div style="min-width:0"><h1 id="chatTitle">__CHAT_TITLE__</h1><small><span id="count">0</span> items</small></div></div>
+            <div style="display:flex;gap:8px"><button class="ib" id="sortBtn" title="Change sort order" aria-label="Change sort order"><svg viewBox="0 0 24 24"><path d="M7 4v16M7 20l-3-3M7 20l3-3M17 20V4M17 4l-3 3M17 4l3 3"/></svg></button>__THEME_BTN__</div>
+          </header>
+          <main class="shell"><div class="layout">
+            <section class="stage" id="stage" aria-label="Player">
+              <div class="screen" id="screen">
+                <div class="empty" id="empty"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z"/></svg><p>Choose something from the list to start playing.</p></div>
+                <video id="video" controls playsinline preload="auto" hidden></video>
+                <div class="panel" id="audioPanel" hidden><div class="big"><svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div><h3 id="audioName"></h3><p id="audioSub"></p><audio id="audio" controls preload="auto"></audio></div>
+                <div class="panel" id="docPanel" hidden><div class="big"><svg viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg></div><h3 id="docName"></h3><p id="docSub"></p><a class="btn primary" id="docDl" href="#" download>Download file</a></div>
+              </div>
+              <div class="runway" id="runway" hidden><div class="bar"><div id="rbuf"></div><b id="rplay"></b></div><span id="rtext">Ready</span><em id="spd"></em></div>
+              <div class="now"><h2 id="nowTitle">Nothing playing</h2><p id="nowSub">Keys: Space play, J/L skip 10s, F fullscreen, N/P next and previous</p></div>
+              <div class="tools">
+                <button class="btn" id="prevBtn" disabled><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>Previous</button>
+                <button class="btn" id="nextBtn" disabled>Next<svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg></button>
+                <select id="speed" aria-label="Playback speed"><option value="0.75">0.75x</option><option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="1.75">1.75x</option><option value="2">2x</option><option value="2.5">2.5x</option></select>
+                <label><input type="checkbox" id="auto" checked>Play next automatically</label>
+                <span class="sp"></span>
+                <button class="ib" id="pipBtn" title="Picture in picture" aria-label="Picture in picture"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1"/></svg></button>
+                <a class="btn" id="vlcBtn" href="#">VLC</a>
+                <button class="ib" id="copyBtn" title="Copy stream link" aria-label="Copy stream link"><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.700l1-1"/></svg></button>
+                <a class="ib" id="dlBtn" href="#" download title="Download" aria-label="Download"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg></a>
+                <button class="ib" id="closeBtn" title="Close player" aria-label="Close player"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+                <div class="jump" style="width:100%;justify-content:flex-end"><input id="jumpIn" type="number" placeholder="Message ID" aria-label="Jump to message ID"><button class="btn" id="jumpBtn">Go to ID</button></div>
+              </div>
+            </section>
+            <section class="library">
+              <div class="filters">
+                <div class="seg" role="group" aria-label="Filter by type"><button data-f="all" aria-pressed="true">All</button><button data-f="video" aria-pressed="false">Videos</button><button data-f="audio" aria-pressed="false">Audio</button><button data-f="document" aria-pressed="false">Files</button></div>
+                <input id="q" class="field" type="search" placeholder="Filter by name, caption or ID" autocomplete="off">
+              </div>
+              <div class="list" id="list"></div>
+              <div class="more" id="more"><div class="spin" id="spin" hidden></div><button class="btn" id="moreBtn">Load older media</button></div>
+            </section>
+          </div></main>
+          <div class="toast" id="toast" role="status"></div>
+          <script>
+          (() => {
+          const CHAT = __CHAT_JSON__;
+          const INITIAL = __ITEMS_JSON__;
+          const $ = id => document.getElementById(id);
+          const S = {items:[], map:new Map(), filter:'all', desc:true, next:0, busy:false, done:false, cur:null, retries:0, seek:null, saved:0, speed:1, holding:false, target:8, stalled:false};
+          try{ S.desc = localStorage.getItem('sort') !== 'asc'; S.speed = parseFloat(localStorage.getItem('speed')||'1')||1; }catch(e){}
+          const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+          const IC = {
+            video:'<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z"/></svg>',
+            audio:'<svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+            document:'<svg viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>',
+            link:'<svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.700l1-1"/></svg>',
+            down:'<svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg>'
+          };
+          const fmtBytes = b => { if(!b) return '0 MB'; const m=b/1048576; return m>=1024 ? (m/1024).toFixed(2)+' GB' : m.toFixed(1)+' MB'; };
+          const fmtDur = s => { s=Math.floor(s||0); if(!s) return ''; const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return h? `${h}:${String(m).padStart(2,'0')}:${String(x).padStart(2,'0')}` : `${m}:${String(x).padStart(2,'0')}`; };
+          const urlOf = it => location.origin + it.path;
+          const mediaEl = () => { const it = S.cur && S.map.get(S.cur); return it ? (it.kind==='audio' ? $('audio') : (it.kind==='video' ? $('video') : null)) : null; };
+          let toastT;
+          function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toastT); toastT=setTimeout(()=>t.classList.remove('show'),2300); }
+          function prewarm(id){ fetch('/api/prewarm/'+encodeURIComponent(CHAT)+'/'+id,{method:'POST'}).catch(()=>{}); }
+
+          /* ---------- list ---------- */
+          function visible(){
+            const q = $('q').value.trim().toLowerCase();
+            const l = S.items.filter(it => (S.filter==='all'||it.kind===S.filter) && (!q || it.display_name.toLowerCase().includes(q) || (it.caption||'').toLowerCase().includes(q) || String(it.msg_id).includes(q)));
+            l.sort((a,b)=> S.desc ? b.msg_id-a.msg_id : a.msg_id-b.msg_id);
+            return l;
+          }
+          function render(){
+            const l = visible();
+            $('count').textContent = l.length;
+            const q = $('q').value.trim();
+            if(!l.length){
+              $('list').innerHTML = `<div class="none"><span>${S.busy?'Loading media…':'No media matches here yet.'}</span>${q&&!S.busy?`<button class="btn" id="deepSearch">Search the whole channel for "${esc(q)}"</button>`:''}</div>`;
+            } else {
+              $('list').innerHTML = l.map(it => `
+                <article class="row${it.msg_id===S.cur?' cur':''}" data-id="${it.msg_id}" tabindex="0">
+                  <div class="glyph k-${it.kind}">${IC[it.kind]||IC.document}</div>
+                  <div class="meta"><h3 class="name">${esc(it.actual_name)}</h3>
+                    <p class="sub"><span>#${it.msg_id}</span><span>${fmtBytes(it.size)}</span>${it.duration?`<span>${fmtDur(it.duration)}</span>`:''}${it.date?`<span>${esc(it.date)}</span>`:''}<span>${esc(it.ext)}</span></p>
+                    ${it.caption?`<p class="cap">${esc(it.caption)}</p>`:''}</div>
+                  <div class="acts"><button class="ib" data-act="copy" title="Copy stream link" aria-label="Copy stream link">${IC.link}</button><a class="ib hide-sm" data-act="dl" href="${urlOf(it)}?download=1" download title="Download" aria-label="Download">${IC.down}</a></div>
+                </article>`).join('');
+            }
+            $('moreBtn').hidden = S.done || S.busy;
+            $('more').style.display = (S.done && !S.busy) ? 'none' : 'grid';
+            updateNav();
+          }
+          function ingest(arr){ for(const it of arr){ if(!S.map.has(it.msg_id)) S.items.push(it); S.map.set(it.msg_id,it); } }
+
+          async function fetchBatch(o={}){
+            if(S.busy) return false;
+            S.busy = true; $('spin').hidden = false; $('moreBtn').hidden = true;
+            try{
+              const p = new URLSearchParams({offset_id: o.fresh ? 0 : S.next});
+              if(o.q) p.set('q', o.q);
+              if(o.around) p.set('around_id', o.around);
+              const r = await fetch('/api/media/'+encodeURIComponent(CHAT)+'?'+p);
+              const d = await r.json();
+              if(d.chat_title){ $('chatTitle').textContent = d.chat_title; document.title = d.chat_title; }
+              ingest(d.items||[]);
+              if(!o.q){
+                if(d.next_offset_id) S.next = (o.around && S.next) ? Math.min(S.next, d.next_offset_id) : d.next_offset_id;
+                if(!o.around) S.done = !d.has_more;
+              }
+              return (d.items||[]).length > 0;
+            }catch(e){ toast('Could not load media. Is the script still running?'); return false; }
+            finally{ S.busy = false; $('spin').hidden = true; render(); }
+          }
+
+          /* ---------- player ---------- */
+          function setRunway(txt, low){ const r=$('rtext'); r.textContent=txt; r.classList.toggle('low', !!low); }
+          function drawRunway(m){
+            const d = m.duration;
+            if(!isFinite(d) || d<=0){ return; }
+            let h='', ahead=0; const b=m.buffered, t=m.currentTime;
+            for(let i=0;i<b.length;i++){
+              h += `<i style="left:${b.start(i)/d*100}%;width:${(b.end(i)-b.start(i))/d*100}%"></i>`;
+              if(b.start(i)<=t+0.25 && b.end(i)>=t) ahead = b.end(i)-t;
+            }
+            $('rbuf').innerHTML = h; $('rplay').style.width = (t/d*100)+'%';
+            if(S.holding){ setRunway(`Buffering ${Math.round(ahead)}s of ${S.target}s before resuming`, true); releaseHold(m, ahead); }
+            else if(m.paused && !m.ended) setRunway(`${fmtDur(t)||'0:00'} of ${fmtDur(d)}  •  ${Math.round(ahead)}s buffered ahead`);
+            else setRunway(`${fmtDur(t)||'0:00'} of ${fmtDur(d)}  •  ${ahead>=1?Math.round(ahead)+'s buffered ahead':'Buffering…'}`, ahead<4);
+          }
+          function holdForBuffer(m){
+            if(S.holding || m.ended || !isFinite(m.duration)){ setRunway('Buffering…', true); return; }
+            if(S.stalled) S.target = Math.min(90, S.target + 10);   // each stall asks for a bigger cushion
+            S.stalled = true; S.holding = true; m.pause(); drawRunway(m);
+          }
+          function releaseHold(m, ahead){
+            if(ahead >= S.target || ahead >= (m.duration - m.currentTime) - 0.5){ S.holding = false; m.play().catch(()=>{}); }
+          }
+          const posKey = id => 'pos:'+CHAT+':'+id;
+          function savePos(m){ const now=Date.now(); if(now-S.saved<3000||!S.cur) return; S.saved=now; try{ if(m.currentTime>5) localStorage.setItem(posKey(S.cur), String(Math.floor(m.currentTime))); }catch(e){} }
+          function clearPos(){ try{ localStorage.removeItem(posKey(S.cur)); }catch(e){} }
+
+          function stopMedia(){ for(const m of [$('video'),$('audio')]){ m.pause(); m.removeAttribute('src'); m.load(); } }
+          function showOnly(which){ $('empty').hidden = which!=='empty'; $('video').hidden = which!=='video'; $('audioPanel').hidden = which!=='audio'; $('docPanel').hidden = which!=='doc'; }
+
+          function openItem(id, o={}){
+            const it = S.map.get(id); if(!it) return;
+            stopMedia(); S.cur = id; S.retries = 0; S.seek = null; S.holding = false; S.target = 8; S.stalled = false; prewarm(id);
+            const url = urlOf(it), isMedia = it.kind==='video'||it.kind==='audio';
+            $('nowTitle').textContent = it.actual_name;
+            $('nowSub').textContent = `#${it.id||it.msg_id}  •  ${fmtBytes(it.size)}${it.duration?'  •  '+fmtDur(it.duration):''}${it.date?'  •  '+it.date:''}  •  ${it.internal_name}`;
+            $('dlBtn').href = url+'?download=1'; $('vlcBtn').href = 'vlc://'+url; $('vlcBtn').hidden = !isMedia;
+            $('pipBtn').hidden = it.kind!=='video'; $('runway').hidden = !isMedia;
+            $('rbuf').innerHTML=''; $('rplay').style.width='0'; setRunway('Connecting…');
+            if(it.kind==='video'){ showOnly('video'); const v=$('video'); v.defaultPlaybackRate=S.speed; v.src=url; v.playbackRate=S.speed; v.play().catch(()=>{}); }
+            else if(it.kind==='audio'){ showOnly('audio'); $('audioName').textContent=it.actual_name; $('audioSub').textContent=`${fmtBytes(it.size)}${it.duration?'  •  '+fmtDur(it.duration):''}`; const a=$('audio'); a.defaultPlaybackRate=S.speed; a.src=url; a.playbackRate=S.speed; a.play().catch(()=>{}); }
+            else { showOnly('doc'); $('docName').textContent=it.actual_name; $('docSub').textContent=`${it.internal_name}  •  ${fmtBytes(it.size)}`; $('docDl').href=url+'?download=1'; }
+            document.title = it.actual_name;
+            try{ history.replaceState(null,'','#'+id); }catch(e){}
+            if('mediaSession' in navigator && isMedia){
+              try{
+                navigator.mediaSession.metadata = new MediaMetadata({title: it.actual_name, artist: $('chatTitle').textContent});
+                navigator.mediaSession.setActionHandler('nexttrack', ()=>nav(1));
+                navigator.mediaSession.setActionHandler('previoustrack', ()=>nav(-1));
+              }catch(e){}
+            }
+            render();
+            const row = document.querySelector(`.row[data-id="${id}"]`); if(row && !o.noScroll) row.scrollIntoView({block:'nearest'});
+            if(matchMedia('(max-width:960px)').matches) window.scrollTo({top:0,behavior:'smooth'});
+          }
+          function closePlayer(){ stopMedia(); S.cur=null; showOnly('empty'); $('runway').hidden=true; $('nowTitle').textContent='Nothing playing'; $('nowSub').textContent='Keys: Space play, J/L skip 10s, F fullscreen, N/P next and previous'; try{ history.replaceState(null,'',location.pathname); }catch(e){} document.title=$('chatTitle').textContent; render(); }
+
+          function updateNav(){
+            const l = visible(), i = l.findIndex(x=>x.msg_id===S.cur);
+            const older = S.desc ? i>=l.length-1 : i<=0;       // the edge where older media would continue
+            $('prevBtn').disabled = i<0 || (i<=0 && !(!S.desc && !S.done));
+            $('nextBtn').disabled = i<0 || (i>=l.length-1 && !(S.desc && !S.done));
+          }
+          async function nav(step){
+            if(!S.cur) return;
+            let l = visible(), i = l.findIndex(x=>x.msg_id===S.cur); if(i<0) return;
+            let t = i+step;
+            const needOlder = S.desc ? t>=l.length : t<0;
+            if(needOlder && !S.done){
+              const before = S.items.length; await fetchBatch();
+              l = visible(); i = l.findIndex(x=>x.msg_id===S.cur); t = i+step;
+              if(S.items.length===before && (t<0||t>=l.length)) return;
+            }
+            if(t>=0 && t<l.length) openItem(l[t].msg_id);
+          }
+          async function jumpTo(id){
+            if(!id||id<=0) return;
+            if(S.map.has(id)){ openItem(id); return; }
+            toast('Looking for #'+id+'…');
+            try{
+              const r = await fetch('/api/item/'+encodeURIComponent(CHAT)+'/'+id); const d = await r.json();
+              if(d.item){ ingest([d.item]); render(); openItem(id); return; }
+            }catch(e){}
+            await fetchBatch({around:id});
+            if(S.map.has(id)) openItem(id); else toast('No media found at #'+id);
+          }
+          function copyLink(id){
+            const it = S.map.get(id); if(!it) return; prewarm(id);
+            navigator.clipboard.writeText(urlOf(it)).then(()=>toast('Stream link copied')).catch(()=>prompt('Copy this link:', urlOf(it)));
+          }
+
+          /* ---------- media element events ---------- */
+          function onMeta(m){
+            if(S.seek!=null){ if(S.seek>0) m.currentTime=S.seek; S.seek=null; return; }
+            let t=0; try{ t=parseFloat(localStorage.getItem(posKey(S.cur))||'0'); }catch(e){}
+            if(t>5 && t<m.duration-15){ m.currentTime=t; toast('Resumed at '+fmtDur(t)); }
+          }
+          function onError(m){
+            if(!m.getAttribute('src')||!S.cur) return;
+            const it = S.map.get(S.cur);
+            if(S.retries>=4){ setRunway('Playback failed. Try VLC or download.', true); toast('Playback failed. Browsers cannot play every format, try VLC.'); return; }
+            S.retries++; S.seek = m.currentTime||0; setRunway('Reconnecting…', true);
+            setTimeout(()=>{ if(S.cur===it.msg_id){ m.src=urlOf(it); m.play().catch(()=>{}); } }, 700*S.retries);
+          }
+          for(const m of [$('video'),$('audio')]){
+            m.addEventListener('progress',()=>drawRunway(m));
+            m.addEventListener('timeupdate',()=>{drawRunway(m);savePos(m)});
+            m.addEventListener('pause',()=>drawRunway(m));
+            m.addEventListener('loadedmetadata',()=>onMeta(m));
+            m.addEventListener('waiting',()=>holdForBuffer(m));
+            m.addEventListener('play',()=>{S.holding=false});
+            m.addEventListener('playing',()=>{S.retries=0;drawRunway(m)});
+            m.addEventListener('ended',()=>{clearPos(); if($('auto').checked) nav(1);});
+            m.addEventListener('error',()=>onError(m));
+          }
+
+          /* ---------- wiring ---------- */
+          $('list').addEventListener('click', e=>{
+            if(e.target.id==='deepSearch'){ fetchBatch({q:$('q').value.trim()}); return; }
+            const row = e.target.closest('.row'); if(!row) return;
+            const id = parseInt(row.dataset.id,10), act = e.target.closest('[data-act]');
+            if(act && act.dataset.act==='copy'){ copyLink(id); return; }
+            if(act && act.dataset.act==='dl'){ return; }
+            openItem(id,{noScroll:true});
+          });
+          $('list').addEventListener('keydown', e=>{ if(e.key==='Enter'){ const row=e.target.closest('.row'); if(row) openItem(parseInt(row.dataset.id,10),{noScroll:true}); }});
+          document.querySelectorAll('.seg button').forEach(b=>b.addEventListener('click',()=>{
+            S.filter=b.dataset.f; document.querySelectorAll('.seg button').forEach(x=>x.setAttribute('aria-pressed', x===b)); render();
+          }));
+          $('q').addEventListener('input', render);
+          $('moreBtn').onclick = ()=>fetchBatch();
+          $('prevBtn').onclick = ()=>nav(-1); $('nextBtn').onclick = ()=>nav(1);
+          $('closeBtn').onclick = closePlayer;
+          $('copyBtn').onclick = ()=>copyLink(S.cur);
+          $('jumpBtn').onclick = ()=>jumpTo(parseInt($('jumpIn').value,10));
+          $('jumpIn').addEventListener('keydown',e=>{ if(e.key==='Enter') jumpTo(parseInt($('jumpIn').value,10)); });
+          $('pipBtn').onclick = ()=>{ const v=$('video'); if(document.pictureInPictureElement) document.exitPictureInPicture(); else if(v.requestPictureInPicture) v.requestPictureInPicture().catch(()=>toast('Picture in picture is not available')); };
+          $('speed').value = String(S.speed);
+          $('speed').onchange = ()=>{ S.speed=parseFloat($('speed').value); try{localStorage.setItem('speed',S.speed)}catch(e){} for(const m of [$('video'),$('audio')]){ m.defaultPlaybackRate=S.speed; m.playbackRate=S.speed; } };
+          $('sortBtn').onclick = ()=>{ S.desc=!S.desc; try{localStorage.setItem('sort',S.desc?'desc':'asc')}catch(e){} toast(S.desc?'Newest first':'Oldest first'); render(); };
+          $('themeBtn').onclick = ()=>{ const r=document.documentElement, n=r.dataset.theme==='light'?'dark':'light'; r.dataset.theme=n; try{localStorage.setItem('theme',n)}catch(e){} };
+
+          document.addEventListener('keydown', e=>{
+            const tag = (e.target.tagName||'').toLowerCase();
+            if(['input','textarea','select','button','a'].includes(tag) || e.ctrlKey || e.metaKey || e.altKey) return;
+            const m = mediaEl(); const k = e.key.toLowerCase();
+            if(k==='n'){ nav(1); return; } if(k==='p'){ nav(-1); return; } if(k==='escape' && S.cur){ closePlayer(); return; }
+            if(!m || document.activeElement===m) return;
+            if(k===' '||k==='k'){ e.preventDefault(); m.paused?m.play():m.pause(); }
+            else if(k==='j'||e.key==='ArrowLeft'){ e.preventDefault(); m.currentTime=Math.max(0,m.currentTime-(k==='j'?10:5)); }
+            else if(k==='l'||e.key==='ArrowRight'){ e.preventDefault(); m.currentTime=m.currentTime+(k==='l'?10:5); }
+            else if(k==='f' && m===$('video')){ document.fullscreenElement?document.exitFullscreen():m.requestFullscreen&&m.requestFullscreen(); }
+            else if(k==='m'){ m.muted=!m.muted; }
+          });
+
+          setInterval(()=>{
+            if(!mediaEl()) return;
+            fetch('/api/stats').then(r=>r.json()).then(d=>{ $('spd').textContent=`Telegram to server ${d.in_mbps.toFixed(1)} MB/s  •  server to player ${d.out_mbps.toFixed(1)} MB/s`; }).catch(()=>{});
+          }, 2500);
+
+          /* ---------- boot ---------- */
+          ingest(INITIAL); render();
+          fetchBatch({fresh:true}).then(()=>{ const h=parseInt(location.hash.slice(1),10); if(h) jumpTo(h); });
+          })();
+          </script></body></html>"""
+
+
+          def _page(template: str, **extra) -> str:
+              out = (template.replace("__CSS__", BASE_CSS).replace("__THEME_BOOT__", THEME_BOOT)
+                     .replace("__FONTS__", FONTS).replace("__THEME_BTN__", THEME_BTN))
+              for k, v in extra.items():
+                  out = out.replace(f"__{k}__", v)
+              return out
+
+
+          def _safe_json(obj) -> str:
+              return json.dumps(obj).replace("</", "<\\/")
+
+
+          # ============================================================================
+          # 5. API HANDLERS
+          # ============================================================================
+          async def api_chats_list_handler(request: web.Request):
+              now = time.time()
+              if dialogs_cache["data"] and now - dialogs_cache["t"] < 60:
+                  return web.json_response({"chats": dialogs_cache["data"]})
+              chats = []
+              try:
+                  async for dialog in app.get_dialogs(limit=400):
+                      chat = dialog.chat
+                      if not chat or not getattr(chat, "id", None):
+                          continue
+                      key = normalize_chat_key(str(chat.id))
+                      if ME_ID and chat.id == ME_ID:
+                          title = "Saved Messages"
+                      else:
+                          title = chat.title or f"{chat.first_name or ''} {chat.last_name or ''}".strip() or "Unknown"
+                      known_chats[key] = (chat.id, title)
+                      ctype = chat.type.value if hasattr(chat.type, "value") else str(chat.type)
+                      chats.append({"id": key, "title": title, "type": ctype.replace("_", " ").title()})
+                  dialogs_cache.update(t=now, data=chats)
+              except Exception as e:
+                  print(f"⚠️ Error fetching dialogs: {e}", flush=True)
+              return web.json_response({"chats": chats})
+
+
+          async def api_media_list_handler(request: web.Request):
+              raw = request.match_info.get("chat_id", "").strip()
+              try:
+                  offset_id = int(request.query.get("offset_id", "0") or 0)
+                  around_id = int(request.query.get("around_id", "0") or 0)
+              except ValueError:
+                  return web.json_response({"error": "bad parameters"}, status=400)
+              title, items, next_offset, has_more = await fast_index_batch(
+                  raw, offset_id=offset_id, around_id=around_id, search_q=request.query.get("q", "").strip())
+              return web.json_response({"chat_title": title, "items": items, "next_offset_id": next_offset, "has_more": has_more})
+
+
+          async def api_single_item_handler(request: web.Request):
+              raw = request.match_info.get("chat_id", "").strip()
+              try:
+                  msg_id = int(request.match_info.get("msg_id", "0"))
+              except ValueError:
+                  return web.json_response({"error": "Invalid message ID"}, status=400)
+              ck = normalize_chat_key(raw)
+              item = channel_index_ram.get(ck, {}).get(msg_id)
+              if not item:
+                  rec = await get_media_record(ck, msg_id)
+                  if not rec:
+                      return web.json_response({"error": "Media not found"}, status=404)
+                  item = make_item(rec, ck)
+              return web.json_response({"item": item})
+
+
+          async def api_stats_handler(request: web.Request):
+              return web.json_response({"in_mbps": STATS["in_mbps"], "out_mbps": STATS["out_mbps"]})
+
+
+          async def api_prewarm_handler(request: web.Request):
+              try:
+                  msg_id = int(request.match_info.get("msg_id", "0"))
+                  if msg_id > 0:
+                      asyncio.create_task(background_prewarm(request.match_info.get("chat_id", ""), msg_id))
+              except Exception:
+                  pass
+              return web.json_response({"ok": True})
+
+
+          # ============================================================================
+          # 6. STREAMING ROUTER
+          # ============================================================================
+          async def dl_router_handler(request: web.Request):
+              parts = [p for p in request.match_info.get("subpath", "").split("/") if p]
+              html_headers = {"Content-Type": "text/html; charset=utf-8"}
+
+              if len(parts) == 0:
+                  if request.method == "HEAD":
+                      return web.Response(status=200, headers=html_headers)
+                  return web.Response(text=_page(HOME_HTML_TEMPLATE), content_type="text/html")
+
+              if len(parts) == 1:
+                  ck = normalize_chat_key(parts[0])
+                  if request.method == "HEAD":
+                      return web.Response(status=200, headers=html_headers)
+                  title = (known_chats.get(ck) or chat_target_cache.get(ck) or (None, f"Channel {ck}"))[1]
+                  ram_items = sorted(channel_index_ram.get(ck, {}).values(), key=lambda x: x["msg_id"], reverse=True)[:100]
+                  page = _page(INDEX_HTML_TEMPLATE, CHAT_TITLE=html.escape(title),
+                               CHAT_JSON=_safe_json(ck), ITEMS_JSON=_safe_json(ram_items))
+                  return web.Response(text=page, content_type="text/html")
+
+              ck = normalize_chat_key(parts[0])
+              try:
+                  msg_id = int(parts[1])
+              except ValueError:
+                  return web.Response(status=400, text="Invalid message ID")
+              rec = await get_media_record(ck, msg_id)
+              if not rec:
+                  return web.Response(status=404, text="Media not found.")
+              size = rec["file_size"]
+              if size <= 0:
+                  return web.Response(status=400, text="Empty file.")
+
+              # ---- Range parsing (supports bytes=a-b, bytes=a-, bytes=-n) ----
+              range_header = request.headers.get("Range")
+              start, end, partial = 0, size - 1, False
+              if range_header:
+                  m = re.match(r"\s*bytes=(\d*)-(\d*)", range_header)
+                  if m and (m.group(1) or m.group(2)):
+                      partial = True
+                      if not m.group(1):
+                          start = max(0, size - int(m.group(2)))
+                      else:
+                          start = int(m.group(1))
+                          if m.group(2):
+                              end = min(int(m.group(2)), size - 1)
+              if start >= size or start > end:
+                  return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+              length = end - start + 1
+
+              safe_name = quote(rec["stream_filename"])
+              disp = "attachment" if request.query.get("download") == "1" else "inline"
+              headers = {
+                  "Content-Type": rec["mime_type"],
+                  "Content-Length": str(length),
+                  "Accept-Ranges": "bytes",
+                  "Content-Disposition": f"{disp}; filename*=UTF-8''{safe_name}",
+                  "Cache-Control": "no-cache, no-store",
+                  "X-Accel-Buffering": "no",
+              }
+              if partial:
+                  headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+              status = 206 if partial else 200
+              if request.method == "HEAD":
+                  return web.Response(status=status, headers=headers)
+
+              resp = web.StreamResponse(status=status, headers=headers)
+              await resp.prepare(request)
+              if request.transport:
+                  sock = request.transport.get_extra_info("socket")
+                  if sock:
+                      try: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                      except Exception: pass
+
+              first_chunk, last_chunk = start // CHUNK_SIZE, end // CHUNK_SIZE
+              sent, my_segments = 0, set()
+              try:
+                  for idx in range(first_chunk, last_chunk + 1):
+                      if request.transport is None or request.transport.is_closing():
+                          break
+                      engine.prefetch(ck, rec, idx, last_chunk, my_segments)
+                      t_w = time.monotonic()
+                      data = await engine.get(ck, rec, idx)
+                      STATS["wait"] += time.monotonic() - t_w
+                      if idx == first_chunk and start % CHUNK_SIZE:
+                          data = data[start % CHUNK_SIZE:]
+                      if sent + len(data) > length:
+                          data = data[:length - sent]
+                      t_w = time.monotonic()
+                      await resp.write(data)
+                      STATS["write"] += time.monotonic() - t_w
+                      STATS["out"] += len(data)
+                      sent += len(data)
+                      if sent >= length:
+                          break
+              except (ConnectionError, ClientError, OSError):
+                  pass                                           # player closed or seeked away
+              except asyncio.TimeoutError:
+                  print(f"⚠️ Timed out waiting for Telegram data (#{msg_id})", flush=True)
+              except Exception as e:
+                  print(f"⚠️ Stream error #{msg_id}: {type(e).__name__}: {e}", flush=True)
+              finally:
+                  engine.cancel_idle(my_segments)
+              return resp
+
+
+          # ============================================================================
+          # 7. MAIN LAUNCHER
+          # ============================================================================
+          def forward_origin_of(message):
+              """Works with both old (forward_from_chat) and new (forward_origin) Pyrogram forks."""
+              chat = getattr(message, "forward_from_chat", None)
+              mid = getattr(message, "forward_from_message_id", None)
+              if chat and mid:
+                  return chat, mid
+              fo = getattr(message, "forward_origin", None)
+              chat, mid = getattr(fo, "chat", None), getattr(fo, "message_id", None)
+              return (chat, mid) if chat and mid else (None, None)
+
+
+          async def main():
+              global tunnel_url, app, ME_ID
+              kill_previous_instance()
+              await cleanup_old_instances()
+              port = get_free_port(8085)
+              tunnel_url = start_tunnel(port)
+              session_name, workdir = prepare_clean_session()
+              print(f"\n🚀 Tunnel active: {tunnel_url}", flush=True)
+
+              app = Client(session_name, api_id=API_ID, api_hash=API_HASH, workdir=workdir,
+                           workers=32, max_concurrent_transmissions=16, sleep_threshold=300)
+              globals()["_tg_app"] = app
+
+              @app.on_message(~filters.service)
+              async def universal_message_handler(client: Client, message: Message):
+                  try:
+                      text = (message.text or message.caption or "").strip()
+                      if text and any(w in text for w in ("trycloudflare.com", "Stream Link", "Channel Media Index")):
+                          return
+                      med = extract_media_object(message)
+                      if med and not isinstance(med, list) and (getattr(med, "file_size", 0) or 0) > 0:
+                          fwd_chat, fwd_msg_id = forward_origin_of(message)
+                          if fwd_chat and getattr(fwd_chat, "id", None) and fwd_msg_id:
+                              chat_key, msg_id = normalize_chat_key(str(fwd_chat.id)), fwd_msg_id
+                          else:
+                              chat_key, msg_id = normalize_chat_key(str(message.chat.id)), message.id
+                          rec = build_media_record(message, med, msg_id, chat_key)
+                          size_mb = rec["file_size"] / (1024 * 1024)
+                          await message.reply_text(
+                              f"🎬 **File:** `{rec['display_name']}` ({size_mb:.1f} MB)\n\n"
+                              f"🚀 **Stream Link:**\n`{tunnel_url}/dl/{chat_key}/{msg_id}/{quote(rec['stream_filename'])}`\n\n"
+                              f"📂 **Channel Media Index:**\n`{tunnel_url}/dl/{chat_key}`",
+                              quote=True)
+                          asyncio.create_task(background_prewarm(chat_key, msg_id))
+                  except Exception as e:
+                      print(f"⚠️ Message handler notice: {e}", flush=True)
+
+              web_app = web.Application()
+              web_app.router.add_route("GET", "/", dl_router_handler)
+              web_app.router.add_route("HEAD", "/", dl_router_handler)
+              web_app.router.add_route("GET", "/api/chats", api_chats_list_handler)
+              web_app.router.add_route("GET", "/api/media/{chat_id}", api_media_list_handler)
+              web_app.router.add_route("GET", "/api/item/{chat_id}/{msg_id}", api_single_item_handler)
+              web_app.router.add_route("POST", "/api/prewarm/{chat_id}/{msg_id}", api_prewarm_handler)
+              web_app.router.add_route("GET", "/api/stats", api_stats_handler)
+              web_app.router.add_route("GET", "/dl/{subpath:.*}", dl_router_handler)
+              web_app.router.add_route("HEAD", "/dl/{subpath:.*}", dl_router_handler)
+              runner = web.AppRunner(web_app, access_log=None)
+              await runner.setup()
+              await web.TCPSite(runner, "0.0.0.0", port).start()
+              globals()["_runner"] = runner
+              globals()["_stats_task"] = asyncio.create_task(stats_loop())
+
+              await app.start()
+              me = await app.get_me()
+              ME_ID = me.id
+              known_chats[normalize_chat_key(str(me.id))] = (me.id, "Saved Messages")
+              try:
+                  print("🔄 Pre-warming channel access hashes...", end="", flush=True)
+                  async for dialog in app.get_dialogs(limit=400):
+                      c = dialog.chat
+                      if c and getattr(c, "id", None) and c.id != me.id:
+                          known_chats[normalize_chat_key(str(c.id))] = (
+                              c.id, c.title or f"{c.first_name or ''} {c.last_name or ''}".strip() or "Chat")
+                  print(" Done!", flush=True)
+              except Exception:
+                  print(" skipped", flush=True)
+              try: await app.storage.save()
+              except Exception: pass
+              active = f"{workdir}/{session_name}.session"
+              if is_valid_logged_in_session(active):
+                  shutil.copyfile(active, f"{SESSION_BASE}.session")
+
+              print(f"🤖 Ready! Logged in as {me.first_name} (@{me.username})", flush=True)
+              print(f"🏠 Home Page: {tunnel_url}", flush=True)
+              print(f"📂 Saved Messages Index: {tunnel_url}/dl/{me.id}", flush=True)
+              print("👉 Send any file or forward media in Saved Messages to generate links!\n" + "=" * 60, flush=True)
+              await asyncio.Event().wait()
+
+
+          if __name__ == "__main__":
+              asyncio.run(main())
+          EOF
+
+      - name: Run Telegram Media Hub
+        run: |
+          timeout -s INT 335m python3 -u stream_hub.py || true
+          pkill -f cloudflared || true
+
+      - name: Save updated session & DC keys back to repo
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f my_telegram_userbot.session dc_media_keys.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: persist telegram session and dc keys [skip ci]"
+            git push
+          else
+            echo "Session and DC keys unchanged."
+          fi
